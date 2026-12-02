@@ -59,11 +59,10 @@ function gridText(p, grid) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The solver of one puzzle. Cell v's literals: 2v (filled) and 2v+1 (empty). val[v]: -1 unknown, 1 filled, 0 empty.
+// Line solving and probing of one puzzle. val[v]: -1 unknown, 1 filled, 0 empty; the trail holds literals 2v (filled)
+// and 2v+1 (empty).
 
 const NO_CONFLICT = -1;
-const PRM = (k, d) => d;
-const EXPL_MIN = true;
 
 class Solver {
   constructor(p) {
@@ -122,105 +121,14 @@ class Solver {
     this.trailLen = 0;
     this.qhead = 0;
     this.trailLim = [];
-    this.reasonCache = new Array(n).fill(null);
-    // clauses
-    this.clauses = [];
-    this.learnts = [];
-    this.watches = [];
-    for (let i = 0; i < 2 * n; i++) this.watches.push([]);
-    this.claInc = 1;
     // lines queue
     this.lineDirty = new Uint8Array(nl);
     this.lineQ = new Int32Array(nl);
     this.lqHead = 0;
     this.lqLen = 0;
-    // heuristic
-    this.activity = new Float64Array(n);
-    this.varInc = 1;
-    this.phase = new Int8Array(n).fill(1);
-    this.heap = new Int32Array(n);
-    this.heapPos = new Int32Array(n).fill(-1);
-    this.heapLen = 0;
-    for (let v = 0; v < n; v++) this.heapInsert(v);
-    this.seen = new Uint8Array(n);
-    this.levelSeen = new Int32Array(n + 1);
-    this.levelStamp = 0;
     // stats and control
     this.work = 0;
-    this.conflicts = 0;
-    this.solved = false;
-    this.failed = false;
-    this.started = false;
-    this.lubyIndex = 0;
-    this.restartLimit = 0;
-    this.conflictsSinceRestart = 0;
-    this.maxLearnts = 4000;
-    this.nextReduce = 3000;
     for (let l = 0; l < nl; l++) this.pushLine(l);
-  }
-
-  // ---- heap (max activity)
-  heapLess(a, b) {
-    return this.activity[a] > this.activity[b] || (this.activity[a] === this.activity[b] && a < b);
-  }
-  heapUp(i) {
-    const h = this.heap;
-    const pos = this.heapPos;
-    const v = h[i];
-    while (i > 0) {
-      const pi = (i - 1) >> 1;
-      const pv = h[pi];
-      if (!this.heapLess(v, pv)) break;
-      h[i] = pv;
-      pos[pv] = i;
-      i = pi;
-    }
-    h[i] = v;
-    pos[v] = i;
-  }
-  heapDown(i) {
-    const h = this.heap;
-    const pos = this.heapPos;
-    const v = h[i];
-    const len = this.heapLen;
-    for (;;) {
-      let c = 2 * i + 1;
-      if (c >= len) break;
-      if (c + 1 < len && this.heapLess(h[c + 1], h[c])) c++;
-      if (!this.heapLess(h[c], v)) break;
-      h[i] = h[c];
-      pos[h[i]] = i;
-      i = c;
-    }
-    h[i] = v;
-    pos[v] = i;
-  }
-  heapInsert(v) {
-    if (this.heapPos[v] >= 0) return;
-    this.heap[this.heapLen] = v;
-    this.heapPos[v] = this.heapLen;
-    this.heapLen++;
-    this.heapUp(this.heapLen - 1);
-  }
-  heapPop() {
-    const h = this.heap;
-    const v = h[0];
-    this.heapPos[v] = -1;
-    this.heapLen--;
-    if (this.heapLen > 0) {
-      h[0] = h[this.heapLen];
-      this.heapPos[h[0]] = 0;
-      this.heapDown(0);
-    }
-    return v;
-  }
-  bump(v) {
-    this.activity[v] += this.varInc;
-    if (this.activity[v] > 1e100) {
-      for (let i = 0; i < this.n; i++) this.activity[i] *= 1e-100;
-      this.varInc *= 1e-100;
-    }
-    if (this.heapPos[v] >= 0) this.heapUp(this.heapPos[v]);
   }
 
   // ---- lines queue
@@ -256,10 +164,7 @@ class Solver {
     const stop = this.trailLim[lvl];
     for (let t = this.trailLen - 1; t >= stop; t--) {
       const v = this.trail[t] >> 1;
-      this.phase[v] = this.val[v];
       this.val[v] = -1;
-      this.reasonCache[v] = null;
-      this.heapInsert(v);
     }
     this.trailLen = stop;
     this.qhead = stop;
@@ -381,56 +286,9 @@ class Solver {
     return true;
   }
 
-  // ---- propagation. Returns NO_CONFLICT, a clause index (>= 0) or -2 - l for line l.
+  // ---- propagation by line solving: NO_CONFLICT, or -2 - l for a line l with no placement left.
   propagate() {
-    const val = this.val;
     for (;;) {
-      while (this.qhead < this.trailLen) {
-        const lit = this.trail[this.qhead++];
-        const fl = lit ^ 1;
-        const ws = this.watches[fl];
-        let i = 0;
-        let j = 0;
-        const len = ws.length;
-        this.work += len;
-        while (i < len) {
-          const ci = ws[i++];
-          const c = this.clauses[ci];
-          if (c.del) continue;
-          const lits = c.lits;
-          if (lits[0] === fl) {
-            lits[0] = lits[1];
-            lits[1] = fl;
-          }
-          const first = lits[0];
-          const fv = val[first >> 1];
-          if (fv >= 0 && (fv ^ (first & 1)) === 1) {
-            ws[j++] = ci;
-            continue;
-          }
-          let found = false;
-          for (let k = 2; k < lits.length; k++) {
-            const q = lits[k];
-            const qv = val[q >> 1];
-            if (qv < 0 || (qv ^ (q & 1)) === 1) {
-              lits[1] = q;
-              lits[k] = fl;
-              this.watches[q].push(ci);
-              found = true;
-              break;
-            }
-          }
-          if (found) continue;
-          ws[j++] = ci;
-          if (fv >= 0) {
-            while (i < len) ws[j++] = ws[i++];
-            ws.length = j;
-            return ci;
-          }
-          this.assign(first >> 1, (first & 1) ^ 1, ci);
-        }
-        ws.length = j;
-      }
       if (this.lqLen === 0) return NO_CONFLICT;
       const l = this.lineQ[this.lqHead];
       this.lqHead++;
@@ -454,276 +312,6 @@ class Solver {
       }
       this.lineDirty[l] = 0;
     }
-  }
-
-  // ---- explanations. Minimal set of the line's assigned cells (restricted to those before `limitPos` on the trail)
-  // that keeps the line infeasible, with cell index `fixI` forced to `fixV` (fixI < 0: none). Returns false lits.
-  explainLine(l, limitPos, fixI, fixV) {
-    const cells = this.lineCells[l];
-    const n = cells.length;
-    const clue = this.lineClue[l];
-    const lv = this.lv;
-    const val = this.val;
-    const tp = this.trailPos;
-    const idx = [];
-    for (let i = 0; i < n; i++) {
-      const v = cells[i];
-      if (i !== fixI && val[v] >= 0 && tp[v] < limitPos) {
-        lv[i] = val[v];
-        if (this.level[v] > 0) idx.push(i);
-      } else lv[i] = -1;
-    }
-    if (fixI >= 0) lv[fixI] = fixV;
-    // drop the latest assigned first, keeping the earliest (lowest levels)
-    idx.sort((a, b) => tp[cells[b]] - tp[cells[a]]);
-    if (EXPL_MIN) for (let t = 0; t < idx.length; t++) {
-      const i = idx[t];
-      const keep = lv[i];
-      lv[i] = -1;
-      if (this.forward(n, clue)) lv[i] = keep;
-    }
-    const out = [];
-    for (let t = 0; t < idx.length; t++) {
-      const i = idx[t];
-      if (lv[i] >= 0) out.push(2 * cells[i] + (lv[i] ? 1 : 0));
-    }
-    return out;
-  }
-  // False literals of v's reason (v assigned by propagation).
-  reasonLits(v) {
-    const r = this.reason[v];
-    if (r >= 0) {
-      const lits = this.clauses[r].lits;
-      return lits.subarray(1);
-    }
-    let c = this.reasonCache[v];
-    if (c === null) {
-      const l = -2 - r;
-      const pos = l === this.rowOf[v] ? this.posInRow[v] : this.posInCol[v];
-      c = this.explainLine(l, this.trailPos[v], pos, this.val[v] ^ 1);
-      this.reasonCache[v] = c;
-    }
-    return c;
-  }
-
-  // ---- conflict analysis (first UIP, with recursive minimisation)
-  analyze(conf) {
-    const seen = this.seen;
-    const learnt = [0];
-    let confLits;
-    if (conf >= 0) {
-      const c = this.clauses[conf];
-      if (c.learnt) this.bumpClause(c);
-      confLits = c.lits;
-    } else {
-      confLits = this.explainLine(-2 - conf, this.trailLen, -1, 0);
-    }
-    const cur = this.trailLim.length;
-    let pathC = 0;
-    let idx = this.trailLen - 1;
-    let p = -1;
-    let lits = confLits;
-    for (;;) {
-      this.work += lits.length;
-      for (let t = 0; t < lits.length; t++) {
-        const q = lits[t];
-        const v = q >> 1;
-        if (seen[v] || this.level[v] === 0) continue;
-        seen[v] = 1;
-        this.bump(v);
-        if (this.level[v] >= cur) pathC++;
-        else learnt.push(q);
-      }
-      while (!seen[this.trail[idx] >> 1]) idx--;
-      p = this.trail[idx];
-      idx--;
-      const v = p >> 1;
-      seen[v] = 0;
-      pathC--;
-      if (pathC === 0) break;
-      const r = this.reason[v];
-      if (r >= 0 && this.clauses[r].learnt) this.bumpClause(this.clauses[r]);
-      lits = this.reasonLits(v);
-    }
-    learnt[0] = p ^ 1;
-    // minimisation
-    const toClear = learnt.slice(1);
-    let abstract = 0;
-    for (let t = 1; t < learnt.length; t++) abstract |= 1 << (this.level[learnt[t] >> 1] & 31);
-    let jj = 1;
-    for (let t = 1; t < learnt.length; t++) {
-      const q = learnt[t];
-      const v = q >> 1;
-      if (this.reason[v] === -1 || !this.litRedundant(v, abstract, toClear)) learnt[jj++] = q;
-    }
-    learnt.length = jj;
-    for (let t = 0; t < toClear.length; t++) seen[toClear[t] >> 1] = 0;
-    // backjump level
-    let bt = 0;
-    if (learnt.length > 1) {
-      let mi = 1;
-      for (let t = 2; t < learnt.length; t++) if (this.level[learnt[t] >> 1] > this.level[learnt[mi] >> 1]) mi = t;
-      const tmp = learnt[1];
-      learnt[1] = learnt[mi];
-      learnt[mi] = tmp;
-      bt = this.level[learnt[1] >> 1];
-    }
-    return { learnt, bt };
-  }
-  litRedundant(v0, abstract, toClear) {
-    const seen = this.seen;
-    const stack = [v0];
-    const top = toClear.length;
-    while (stack.length > 0) {
-      const v = stack.pop();
-      const lits = this.reasonLits(v);
-      this.work += lits.length;
-      for (let t = 0; t < lits.length; t++) {
-        const q = lits[t];
-        const u = q >> 1;
-        if (seen[u] || this.level[u] === 0) continue;
-        if (this.reason[u] !== -1 && ((1 << (this.level[u] & 31)) & abstract) !== 0) {
-          seen[u] = 1;
-          stack.push(u);
-          toClear.push(q);
-        } else {
-          for (let s = top; s < toClear.length; s++) seen[toClear[s] >> 1] = 0;
-          toClear.length = top;
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-  bumpClause(c) {
-    c.act += this.claInc;
-    if (c.act > 1e20) {
-      for (const x of this.learnts) x.act *= 1e-20;
-      this.claInc *= 1e-20;
-    }
-  }
-  computeLbd(lits) {
-    this.levelStamp++;
-    let lbd = 0;
-    for (let t = 0; t < lits.length; t++) {
-      const lv = this.level[lits[t] >> 1];
-      if (this.levelSeen[lv] !== this.levelStamp) {
-        this.levelSeen[lv] = this.levelStamp;
-        lbd++;
-      }
-    }
-    return lbd;
-  }
-  addLearnt(learnt) {
-    const ci = this.clauses.length;
-    const c = { lits: Int32Array.from(learnt), learnt: true, act: 0, lbd: this.computeLbd(learnt), del: false };
-    this.clauses.push(c);
-    this.learnts.push(ci);
-    this.watches[learnt[0]].push(ci);
-    this.watches[learnt[1]].push(ci);
-    this.bumpClause(c);
-    return ci;
-  }
-  reduceDb() {
-    const val = this.val;
-    const cl = this.clauses;
-    const keep = [];
-    const cand = [];
-    for (const ci of this.learnts) {
-      const c = cl[ci];
-      const v = c.lits[0] >> 1;
-      const locked = this.reason[v] === ci && val[v] >= 0;
-      if (locked || c.lbd <= 2) keep.push(ci);
-      else cand.push(ci);
-    }
-    cand.sort((a, b) => cl[a].lbd - cl[b].lbd || cl[b].act - cl[a].act || a - b);
-    const half = cand.length >> 1;
-    for (let t = 0; t < cand.length; t++) {
-      if (t < half) keep.push(cand[t]);
-      else {
-        cl[cand[t]].del = true;
-        cl[cand[t]].lits = null;
-      }
-    }
-    keep.sort((a, b) => a - b);
-    this.learnts = keep;
-  }
-
-  luby(i) {
-    let size = 1;
-    let seq = 0;
-    while (size < i + 1) {
-      seq++;
-      size = 2 * size + 1;
-    }
-    let x = i;
-    while (size - 1 !== x) {
-      size = (size - 1) >> 1;
-      seq--;
-      x = x % size;
-    }
-    return 1 << seq;
-  }
-
-  // ---- search for `budget` more work units; true when solved
-  run(budget) {
-    if (this.solved || this.failed) return this.solved;
-    const stopAt = this.work + budget;
-    if (!this.started) {
-      this.started = true;
-      this.restartLimit = PRM('RB', 30) * this.luby(this.lubyIndex++);
-    }
-    while (this.work < stopAt) {
-      const conf = this.propagate();
-      if (conf !== NO_CONFLICT) {
-        this.conflicts++;
-        this.conflictsSinceRestart++;
-        if (this.trailLim.length === 0) {
-          this.failed = true;
-          return false;
-        }
-        const { learnt, bt } = this.analyze(conf);
-        this.backtrack(bt);
-        if (learnt.length === 1) this.assign(learnt[0] >> 1, (learnt[0] & 1) ^ 1, -1);
-        else {
-          const ci = this.addLearnt(learnt);
-          this.assign(learnt[0] >> 1, (learnt[0] & 1) ^ 1, ci);
-        }
-        this.varInc /= 0.95;
-        this.claInc /= 0.999;
-        if (this.conflicts >= this.nextReduce) {
-          this.nextReduce = this.conflicts + this.maxLearnts;
-          this.maxLearnts += 300;
-          this.reduceDb();
-        }
-        continue;
-      }
-      if (this.trailLen === this.n) {
-        this.solved = true;
-        return true;
-      }
-      if (this.conflictsSinceRestart >= this.restartLimit) {
-        this.conflictsSinceRestart = 0;
-        this.restartLimit = PRM('RB', 30) * this.luby(this.lubyIndex++);
-        this.backtrack(0);
-        continue;
-      }
-      let v = -1;
-      while (this.heapLen > 0) {
-        const u = this.heapPop();
-        if (this.val[u] < 0) {
-          v = u;
-          break;
-        }
-      }
-      if (v < 0) {
-        this.solved = true;
-        return true;
-      }
-      this.trailLim.push(this.trailLen);
-      this.assign(v, this.phase[v], -1);
-    }
-    return false;
   }
 
   // Failed-literal probing at level 0: each unknown cell is set both ways and line solved; a side that contradicts
@@ -777,23 +365,28 @@ class Sat {
     this.trailLen = 0;
     this.qhead = 0;
     this.trailLim = [];
-    this.cls = [];
+    this.ar = new Int32Array(1 << 16);
+    this.arLen = 0;
+    this.arWaste = 0;
+    this.clOff = [];
+    this.clSize = [];
     this.clLearnt = [];
     this.clLbd = [];
     this.clAct = [];
     this.learnts = [];
-    this.wl = [];
+    this.wl = new Array(2 * nv).fill(null);
     this.wn = new Int32Array(2 * nv);
-    this.binW = [];
-    for (let i = 0; i < 2 * nv; i++) {
-      this.wl.push(new Int32Array(4));
-      this.binW.push([]);
-    }
+    // two-literal clauses of the formula, as (key, other, clause) triples until finalize() packs them by key
+    this.binPend = new Int32Array(3 << 16);
+    this.binPendLen = 0;
+    this.binStart = new Int32Array(2 * nv + 1);
+    this.binData = new Int32Array(0);
+    this.frozen = false;
     this.activity = new Float64Array(nv);
     this.varInc = 1;
-    this.varDecay = PRM('VD', 0.85);
+    this.varDecay = 0.85;
     this.claInc = 1;
-    this.phase = new Int8Array(nv);
+    this.phase = new Int8Array(nv).fill(0);
     this.heap = new Int32Array(nv);
     this.heapPos = new Int32Array(nv).fill(-1);
     this.heapLen = 0;
@@ -810,118 +403,10 @@ class Sat {
     this.maxLearnts = 4000;
     this.nextReduce = 4000;
     this.started = false;
-    this.trailPos = new Int32Array(nv);
     this.heapVars = nv;
     this.heapLo = 0;
+    this.one = new Int32Array(1);
     this.scan = 0;
-    this.ls = null;
-    this.nCells = 0;
-  }
-  // Line solving as a second propagator over the cells (variables 0..nCells-1), explained lazily.
-  attachLines(ls) {
-    this.ls = ls;
-    this.nCells = ls.n;
-    this.lineDirty = new Uint8Array(ls.nl);
-    this.lineQ = new Int32Array(ls.nl);
-    this.lqHead = 0;
-    this.lqLen = 0;
-    this.reasonCache = new Array(ls.n).fill(null);
-  }
-  pushLine(l) {
-    if (this.lineDirty[l]) return;
-    this.lineDirty[l] = 1;
-    let t = this.lqHead + this.lqLen;
-    if (t >= this.ls.nl) t -= this.ls.nl;
-    this.lineQ[t] = l;
-    this.lqLen++;
-  }
-  clearLines() {
-    const nl = this.ls.nl;
-    while (this.lqLen > 0) {
-      this.lineDirty[this.lineQ[this.lqHead]] = 0;
-      this.lqHead++;
-      if (this.lqHead >= nl) this.lqHead = 0;
-      this.lqLen--;
-    }
-  }
-  // Runs one queued line: -1, or -2 - l when the line has no placement left.
-  lineStep() {
-    const ls = this.ls;
-    const l = this.lineQ[this.lqHead];
-    this.lqHead++;
-    if (this.lqHead >= ls.nl) this.lqHead = 0;
-    this.lqLen--;
-    const cells = ls.lineCells[l];
-    const n = cells.length;
-    const lv = ls.lv;
-    const val = this.val;
-    for (let i = 0; i < n; i++) lv[i] = val[cells[i]];
-    const w0 = ls.work;
-    const ok = ls.solveLine(n, ls.lineClue[l]);
-    this.work += (ls.work - w0) * LINE_COST;
-    if (!ok) {
-      this.lineDirty[l] = 0;
-      return -2 - l;
-    }
-    const canE = ls.canE;
-    const canF = ls.canF;
-    const r = -2 - l;
-    for (let i = 0; i < n; i++) {
-      if (lv[i] >= 0) continue;
-      if (!canE[i]) this.enqueue(2 * cells[i], r);
-      else if (!canF[i]) this.enqueue(2 * cells[i] + 1, r);
-    }
-    this.lineDirty[l] = 0;
-    return -1;
-  }
-  // False literals: a minimal set of line l's cells assigned before trail position limitPos that leaves no placement
-  // with cell index fixI at value fixV (fixI < 0: none).
-  explainLine(l, limitPos, fixI, fixV) {
-    const ls = this.ls;
-    const cells = ls.lineCells[l];
-    const n = cells.length;
-    const clue = ls.lineClue[l];
-    const lv = ls.lv;
-    const val = this.val;
-    const tp = this.trailPos;
-    const idx = [];
-    for (let i = 0; i < n; i++) {
-      const v = cells[i];
-      if (i !== fixI && val[v] >= 0 && tp[v] < limitPos) {
-        lv[i] = val[v];
-        if (this.level[v] > 0) idx.push(i);
-      } else lv[i] = -1;
-    }
-    if (fixI >= 0) lv[fixI] = fixV;
-    idx.sort((a, b) => tp[cells[b]] - tp[cells[a]]);
-    const w0 = ls.work;
-    for (let t = 0; t < idx.length; t++) {
-      const i = idx[t];
-      const keep = lv[i];
-      lv[i] = -1;
-      if (ls.forward(n, clue)) lv[i] = keep;
-    }
-    this.work += (ls.work - w0) * LINE_COST;
-    const out = [];
-    for (let t = 0; t < idx.length; t++) {
-      const i = idx[t];
-      if (lv[i] >= 0) out.push(2 * cells[i] + (lv[i] ? 1 : 0));
-    }
-    return out;
-  }
-  // The false literals of v's reason.
-  reasonLits(v) {
-    const r = this.reason[v];
-    if (r >= 0) return this.cls[r].subarray(1);
-    let c = this.reasonCache[v];
-    if (c === null) {
-      const l = -2 - r;
-      const ls = this.ls;
-      const pos = l === ls.rowOf[v] ? ls.posInRow[v] : ls.posInCol[v];
-      c = this.explainLine(l, this.trailPos[v], pos, this.val[v] ^ 1);
-      this.reasonCache[v] = c;
-    }
-    return c;
   }
   initHeap() {
     for (let v = this.heapLo; v < this.heapVars; v++) if (this.val[v] < 0) this.heapInsert(v);
@@ -999,12 +484,7 @@ class Sat {
     this.val[v] = (q & 1) ^ 1;
     this.level[v] = this.trailLim.length;
     this.reason[v] = r;
-    this.trailPos[v] = this.trailLen;
     this.trail[this.trailLen++] = q;
-    if (v < this.nCells) {
-      this.pushLine(this.ls.rowOf[v]);
-      this.pushLine(this.ls.colOf[v]);
-    }
   }
   // Level-0 clause; false when the formula became unsatisfiable.
   addClause(lits) {
@@ -1035,72 +515,97 @@ class Sat {
   }
   wpush(lit, a, b) {
     let arr = this.wl[lit];
-    const n = this.wn[lit];
-    if (n + 2 > arr.length) {
-      const na = new Int32Array(arr.length * 2);
-      na.set(arr);
-      this.wl[lit] = na;
-      arr = na;
+    if (arr === null) {
+      arr = [];
+      this.wl[lit] = arr;
     }
+    const n = this.wn[lit];
     arr[n] = a;
     arr[n + 1] = b;
     this.wn[lit] = n + 2;
   }
+  binPush(key, other, ci) {
+    if (this.binPendLen + 3 > this.binPend.length) {
+      const na = new Int32Array(this.binPend.length * 2);
+      na.set(this.binPend);
+      this.binPend = na;
+    }
+    this.binPend[this.binPendLen++] = key;
+    this.binPend[this.binPendLen++] = other;
+    this.binPend[this.binPendLen++] = ci;
+  }
+  // Packs the formula's two-literal clauses by literal and propagates level 0 again over the whole formula. Clauses
+  // added later (learnt ones) are all watched. False when the formula is unsatisfiable.
+  finalize() {
+    const n2 = 2 * this.nv;
+    const start = new Int32Array(n2 + 1);
+    const pend = this.binPend;
+    const len = this.binPendLen;
+    for (let t = 0; t < len; t += 3) start[pend[t] + 1] += 2;
+    for (let i = 0; i < n2; i++) start[i + 1] += start[i];
+    const data = new Int32Array(start[n2]);
+    const fill = start.slice(0, n2);
+    for (let t = 0; t < len; t += 3) {
+      const k = pend[t];
+      data[fill[k]++] = pend[t + 1];
+      data[fill[k]++] = pend[t + 2];
+    }
+    this.binStart = start;
+    this.binData = data;
+    this.binPend = null;
+    this.frozen = true;
+    if (this.unsat) return false;
+    this.qhead = 0;
+    if (this.propagate() >= 0) this.unsat = true;
+    return !this.unsat;
+  }
   attach(lits, learnt) {
-    const ci = this.cls.length;
-    this.cls.push(lits);
+    const ci = this.clOff.length;
+    const L = lits.length;
+    if (this.arLen + L > this.ar.length) {
+      const na = new Int32Array(Math.max(this.ar.length * 2, this.arLen + L));
+      na.set(this.ar.subarray(0, this.arLen));
+      this.ar = na;
+    }
+    for (let t = 0; t < L; t++) this.ar[this.arLen + t] = lits[t];
+    this.clOff.push(this.arLen);
+    this.clSize.push(L);
+    this.arLen += L;
     this.clLearnt.push(learnt);
     this.clLbd.push(0);
     this.clAct.push(0);
-    if (lits.length === 2) {
-      this.binW[lits[0] ^ 1].push(lits[1], ci);
-      this.binW[lits[1] ^ 1].push(lits[0], ci);
+    if (L === 2 && !this.frozen) {
+      this.binPush(lits[0] ^ 1, lits[1], ci);
+      this.binPush(lits[1] ^ 1, lits[0], ci);
     } else {
       this.wpush(lits[0] ^ 1, ci, lits[1]);
       this.wpush(lits[1] ^ 1, ci, lits[0]);
     }
     return ci;
   }
-  // Returns -1, the conflicting clause, or -2 - l for a line with no placement left.
+  // Unit propagation: -1, or the conflicting clause. A literal implied by a two-literal clause keeps the other
+  // literal as its reason (reason -2 - lit); one implied by a longer clause keeps the clause.
   propagate() {
-    for (;;) {
-      const c = this.propagateUnits();
-      if (c !== -1) return c;
-      if (this.nCells === 0 || this.lqLen === 0 || this.trailLim.length > LINE_DEPTH) return -1;
-      const d = this.lineStep();
-      if (d !== -1) return d;
-    }
-  }
-  propagateUnits() {
     const val = this.val;
-    const cls = this.cls;
+    const ar = this.ar;
+    const clOff = this.clOff;
+    const clSize = this.clSize;
     while (this.qhead < this.trailLen) {
       const p = this.trail[this.qhead++];
       const fl = p ^ 1; // now false
-      const bw = this.binW[p];
-      const bl = bw.length;
-      this.work += bl >> 1;
-      for (let i = 0; i < bl; i += 2) {
-        const q = bw[i];
+      const bd = this.binData;
+      const b0 = this.binStart[p];
+      const b1 = this.binStart[p + 1];
+      this.work += (b1 - b0) >> 1;
+      for (let i = b0; i < b1; i += 2) {
+        const q = bd[i];
         const qv = val[q >> 1];
-        if (qv < 0) {
-          const lits = cls[bw[i + 1]];
-          if (lits[0] !== q) {
-            lits[1] = lits[0];
-            lits[0] = q;
-          }
-          this.enqueue(q, bw[i + 1]);
-        } else if ((qv ^ (q & 1)) === 0) {
-          const lits = cls[bw[i + 1]];
-          if (lits[0] !== q) {
-            lits[1] = lits[0];
-            lits[0] = q;
-          }
-          return bw[i + 1];
-        }
+        if (qv < 0) this.enqueue(q, -3 - fl);
+        else if ((qv ^ (q & 1)) === 0) return bd[i + 1];
       }
-      const ws = this.wl[p];
       const len = this.wn[p];
+      if (len === 0) continue;
+      const ws = this.wl[p];
       let i = 0;
       let j = 0;
       this.work += len;
@@ -1114,13 +619,15 @@ class Sat {
           ws[j++] = blocker;
           continue;
         }
-        const lits = cls[ci];
-        if (lits === null) continue;
-        if (lits[0] === fl) {
-          lits[0] = lits[1];
-          lits[1] = fl;
+        const L = clSize[ci];
+        if (L === 0) continue;
+        const off = clOff[ci];
+        let first = ar[off];
+        if (first === fl) {
+          first = ar[off + 1];
+          ar[off] = first;
+          ar[off + 1] = fl;
         }
-        const first = lits[0];
         const fv = val[first >> 1];
         if (first !== blocker && fv >= 0 && (fv ^ (first & 1)) === 1) {
           ws[j++] = ci;
@@ -1128,13 +635,12 @@ class Sat {
           continue;
         }
         let found = false;
-        const L = lits.length;
-        for (let k = 2; k < L; k++) {
-          const q = lits[k];
+        for (let k = off + 2; k < off + L; k++) {
+          const q = ar[k];
           const qv = val[q >> 1];
           if (qv < 0 || (qv ^ (q & 1)) === 1) {
-            lits[1] = q;
-            lits[k] = fl;
+            ar[off + 1] = q;
+            ar[k] = fl;
             this.wpush(q ^ 1, ci, first);
             found = true;
             break;
@@ -1161,14 +667,12 @@ class Sat {
       const v = this.trail[t] >> 1;
       this.phase[v] = this.val[v];
       this.val[v] = -1;
-      if (v < this.nCells) this.reasonCache[v] = null;
       if (v < this.heapVars && v >= this.heapLo) this.heapInsert(v);
       else if (v < this.scan) this.scan = v;
     }
     this.trailLen = stop;
     this.qhead = stop;
     this.trailLim.length = lvl;
-    if (this.nCells > 0) this.clearLines();
   }
   bumpClause(ci) {
     this.clAct[ci] += this.claInc;
@@ -1185,12 +689,16 @@ class Sat {
     let idx = this.trailLen - 1;
     let p = -1;
     let ci = conf;
-    let lits = conf >= 0 ? this.cls[conf] : this.explainLine(-2 - conf, this.trailLen, -1, 0);
+    const one = this.one;
+    let arr = this.ar;
+    let off = this.clOff[conf];
+    let len = this.clSize[conf];
+    let start = 0;
     for (;;) {
       if (ci >= 0 && this.clLearnt[ci]) this.bumpClause(ci);
-      this.work += lits.length;
-      for (let t = p === -1 || ci < 0 ? 0 : 1; t < lits.length; t++) {
-        const q = lits[t];
+      this.work += len;
+      for (let t = start; t < len; t++) {
+        const q = arr[off + t];
         const v = q >> 1;
         if (seen[v] || this.level[v] === 0) continue;
         seen[v] = 1;
@@ -1206,7 +714,18 @@ class Sat {
       pathC--;
       if (pathC === 0) break;
       ci = this.reason[v];
-      lits = ci >= 0 ? this.cls[ci] : this.reasonLits(v);
+      if (ci >= 0) {
+        arr = this.ar;
+        off = this.clOff[ci];
+        len = this.clSize[ci];
+        start = 1;
+      } else {
+        one[0] = -3 - ci;
+        arr = one;
+        off = 0;
+        len = 1;
+        start = 0;
+      }
     }
     learnt[0] = p ^ 1;
     const toClear = learnt.slice(1);
@@ -1238,10 +757,21 @@ class Sat {
     while (stack.length > 0) {
       const v = stack.pop();
       const r = this.reason[v];
-      const lits = r >= 0 ? this.cls[r] : this.reasonLits(v);
-      this.work += lits.length;
-      for (let t = r >= 0 ? 1 : 0; t < lits.length; t++) {
-        const q = lits[t];
+      let arr = this.ar;
+      let off = 0;
+      let len = 1;
+      let start = 0;
+      if (r >= 0) {
+        off = this.clOff[r];
+        len = this.clSize[r];
+        start = 1;
+      } else {
+        arr = this.one;
+        arr[0] = -3 - r;
+      }
+      this.work += len;
+      for (let t = start; t < len; t++) {
+        const q = arr[off + t];
         const u = q >> 1;
         if (seen[u] || this.level[u] === 0) continue;
         if (this.reason[u] !== -1 && ((1 << (this.level[u] & 31)) & abstract) !== 0) {
@@ -1273,8 +803,7 @@ class Sat {
     const keep = [];
     const cand = [];
     for (const ci of this.learnts) {
-      const lits = this.cls[ci];
-      const v = lits[0] >> 1;
+      const v = this.ar[this.clOff[ci]] >> 1;
       const locked = this.reason[v] === ci && this.val[v] >= 0;
       if (locked || this.clLbd[ci] <= 2) keep.push(ci);
       else cand.push(ci);
@@ -1285,10 +814,27 @@ class Sat {
     const half = cand.length >> 1;
     for (let t = 0; t < cand.length; t++) {
       if (t < half) keep.push(cand[t]);
-      else this.cls[cand[t]] = null;
+      else {
+        this.arWaste += this.clSize[cand[t]];
+        this.clSize[cand[t]] = 0;
+      }
     }
     keep.sort((a, b) => a - b);
     this.learnts = keep;
+    if (this.arWaste * 2 > this.arLen) {
+      const na = new Int32Array(this.ar.length);
+      let n = 0;
+      for (let ci = 0; ci < this.clOff.length; ci++) {
+        const L = this.clSize[ci];
+        if (L === 0) continue;
+        na.set(this.ar.subarray(this.clOff[ci], this.clOff[ci] + L), n);
+        this.clOff[ci] = n;
+        n += L;
+      }
+      this.ar = na;
+      this.arLen = n;
+      this.arWaste = 0;
+    }
   }
   luby(i) {
     let size = 1;
@@ -1311,11 +857,11 @@ class Sat {
     if (!this.started) {
       this.started = true;
       this.initHeap();
-      this.restartLimit = PRM('RB', 30) * this.luby(this.lubyIndex++);
+      this.restartLimit = 30 * this.luby(this.lubyIndex++);
     }
     while (this.work < stopAt) {
       const conf = this.propagate();
-      if (conf !== -1) {
+      if (conf >= 0) {
         this.conflicts++;
         this.conflictsSinceRestart++;
         if (this.trailLim.length === 0) {
@@ -1343,7 +889,7 @@ class Sat {
       }
       if (this.conflictsSinceRestart >= this.restartLimit) {
         this.conflictsSinceRestart = 0;
-        this.restartLimit = PRM('RB', 30) * this.luby(this.lubyIndex++);
+        this.restartLimit = 30 * this.luby(this.lubyIndex++);
         this.backtrack(0);
         continue;
       }
@@ -1373,7 +919,7 @@ class Sat {
 
 // The order encoding of a puzzle: cell v is variable v (true: filled); for line block j, B(j,p) = "block j starts at
 // or before p". Cells already known (fixed, -1 unknown) are added as units.
-function encode(p, fixed, ph) {
+function encode(p, fixed) {
   const W = p.w;
   const H = p.h;
   let nv = W * H;
@@ -1388,34 +934,42 @@ function encode(p, fixed, ph) {
     for (let y = 0; y < H; y++) cells.push(y * W + x);
     lines.push({ cells, clue: p.cols[x] });
   }
-  const TRUE = -2;
-  const FALSE = -3;
-  const clauses = [];
+  // block j of a line starts within [e[j], lt[j]]; B(j,q) for q in [e[j], lt[j]) is variable base[j] + q - e[j]
   for (const ln of lines) {
     const n = ln.cells.length;
     const clue = ln.clue;
     const k = clue.length;
-    const e = new Array(k);
-    const lt = new Array(k);
-    const base = new Array(k);
+    ln.e = new Array(k);
+    ln.lt = new Array(k);
+    ln.base = new Array(k);
     let acc = 0;
     for (let j = 0; j < k; j++) {
-      e[j] = acc;
+      ln.e[j] = acc;
       acc += clue[j] + 1;
     }
     acc = 0;
     for (let j = k - 1; j >= 0; j--) {
       acc += clue[j];
-      lt[j] = n - acc;
+      ln.lt[j] = n - acc;
       acc += 1;
     }
     for (let j = 0; j < k; j++) {
-      base[j] = nv;
-      nv += Math.max(0, lt[j] - e[j]);
+      ln.base[j] = nv;
+      nv += Math.max(0, ln.lt[j] - ln.e[j]);
     }
-    ln.e = e;
-    ln.lt = lt;
-    ln.base = base;
+  }
+  const sat = new Sat(nv);
+  for (let v = 0; v < W * H; v++) if (fixed[v] >= 0) sat.addClause([2 * v + (fixed[v] ? 0 : 1)]);
+  const TRUE = -2;
+  const FALSE = -3;
+  let ok = true;
+  const out = [];
+  for (const ln of lines) {
+    if (!ok) break;
+    const n = ln.cells.length;
+    const clue = ln.clue;
+    const k = clue.length;
+    const { e, lt, base } = ln;
     const B = (j, q) => {
       if (j >= k) return FALSE;
       if (q < e[j]) return FALSE;
@@ -1424,40 +978,39 @@ function encode(p, fixed, ph) {
     };
     const X = (i) => 2 * ln.cells[i];
     const neg = (q) => (q === TRUE ? FALSE : q === FALSE ? TRUE : q ^ 1);
-    const add = (lits) => {
-      const out = [];
-      for (const q of lits) {
-        if (q === TRUE) return;
-        if (q === FALSE) continue;
-        out.push(q);
-      }
-      clauses.push(out);
+    const add = (a, b, c, d) => {
+      if (!ok || a === TRUE || b === TRUE || c === TRUE || d === TRUE) return;
+      out.length = 0;
+      if (a >= 0) out.push(a);
+      if (b >= 0) out.push(b);
+      if (c >= 0) out.push(c);
+      if (d >= 0) out.push(d);
+      ok = sat.addClause(out);
     };
     if (k === 0) {
-      for (let i = 0; i < n; i++) add([X(i) ^ 1]);
+      for (let i = 0; i < n; i++) add(X(i) ^ 1, FALSE, FALSE, FALSE);
       continue;
     }
     for (let j = 0; j < k; j++) {
-      for (let q = e[j]; q < lt[j] - 1; q++) add([neg(B(j, q)), B(j, q + 1)]);
-      if (j + 1 < k) for (let q = e[j + 1]; q < lt[j + 1]; q++) add([neg(B(j + 1, q)), B(j, q - clue[j] - 1)]);
-      for (let i = e[j]; i < lt[j] + clue[j]; i++) add([neg(B(j, i)), B(j, i - clue[j]), X(i)]);
+      // B(j,q) implies B(j,q+1); block j+1 starting by q needs block j started by q - clue[j] - 1; a block that
+      // started by i and not by i - clue[j] covers cell i
+      for (let q = e[j]; q < lt[j] - 1; q++) add(neg(B(j, q)), B(j, q + 1), FALSE, FALSE);
+      if (j + 1 < k) for (let q = e[j + 1]; q < lt[j + 1]; q++) add(neg(B(j + 1, q)), B(j, q - clue[j] - 1), FALSE, FALSE);
+      for (let i = e[j]; i < lt[j] + clue[j]; i++) add(neg(B(j, i)), B(j, i - clue[j]), X(i), FALSE);
     }
     for (let i = 0; i < n; i++) {
-      // the blocks that surely ended before i: a filled cell needs a later block started by i
+      // the blocks that surely ended before i: a filled cell needs a later block started by i, and the last block
+      // started by i must cover it
       let jm = -1;
       while (jm + 1 < k && i >= lt[jm + 1] + clue[jm + 1]) jm++;
-      add([X(i) ^ 1, B(jm + 1, i)]);
+      add(X(i) ^ 1, B(jm + 1, i), FALSE, FALSE);
       for (let j = jm + 1; j < k; j++) {
         if (i < e[j]) break;
-        add([X(i) ^ 1, neg(B(j, i)), B(j + 1, i), neg(B(j, i - clue[j]))]);
+        add(X(i) ^ 1, neg(B(j, i)), B(j + 1, i), neg(B(j, i - clue[j])));
       }
     }
   }
-  const sat = new Sat(nv);
-  for (let v = 0; v < nv; v++) sat.phase[v] = v < W * H ? (ph & 1) : (ph >> 1) & 1;
-  sat.nClauses0 = clauses.length;
-  for (let v = 0; v < W * H; v++) if (fixed[v] >= 0) sat.addClause([2 * v + (fixed[v] ? 0 : 1)]);
-  for (const c of clauses) if (!sat.addClause(c)) break;
+  sat.finalize();
   return sat;
 }
 
@@ -1466,14 +1019,10 @@ function encode(p, fixed, ph) {
 // turn, slices doubling each round, until all are solved or the fixed total is spent. Solved puzzles are written at
 // once; the rest are written (as they stand) at the end.
 
-const TOTAL_WORK = 1.3e9;
+const TOTAL_WORK = 1.7e9;
 const FIRST_SLICE = 2.0e6;
-const PROBE_CAP = PRM('PC', 800e6);
-const DP_COST = 0.2;
-const HYBRID = PRM('HY', 0) === 1;
-const PORTFOLIO = '2:0'.split(',').map((x) => ({ dc: Number(x.split(':')[0]), ph: Number(x.split(':')[1]) }));
-const LINE_COST = PRM('LC', 0.2);
-const LINE_DEPTH = PRM('LD', 1e9);
+const PROBE_CAP = 800e6;
+const DP_COST = 0.3;
 
 const ids = readdirSync(IN)
   .filter((d) => /^[A-Za-z0-9._-]+$/.test(d))
@@ -1486,60 +1035,54 @@ for (const id of ids) {
   } catch {
     continue;
   }
-  jobs.push({ id, p, ls: null, sat: null, done: false, dead: false, work: 0 });
+  jobs.push({ id, p, stage: 0, fixed: null, sat: null, done: false, dead: false, work: 0, conflicts: 0, unk: 0 });
 }
 
 function write(job, grid) {
   mkdirSync(join(OUT, job.id), { recursive: true });
   writeFileSync(join(OUT, job.id, 'solution.txt'), gridText(job.p, grid));
 }
+// The puzzle's grid as it stands (unknown cells empty).
 function bestGrid(job) {
   const n = job.p.w * job.p.h;
   const g = new Int8Array(n);
   for (let v = 0; v < n; v++) {
-    const x = job.sat ? job.sat.val[v] : job.ls ? job.ls.val[v] : 0;
+    const x = job.sat ? job.sat.val[v] : job.fixed ? job.fixed[v] : 0;
     g[v] = x === 1 ? 1 : 0;
   }
   return g;
 }
+// One slice of a puzzle's work: line solving, probing and encoding the first time, the SAT search after. True when
+// the puzzle's grid is complete.
 function step(job, budget) {
-  if (!job.ls) {
-    job.ls = new Solver(job.p);
-    const conf = job.ls.propagate();
-    if (conf !== NO_CONFLICT || (job.ls.trailLen < job.ls.n && !job.ls.probe(PROBE_CAP))) {
-      job.work += job.ls.work * DP_COST;
+  if (job.stage === 0) {
+    job.stage = 1;
+    const ls = new Solver(job.p);
+    const ok = ls.propagate() === NO_CONFLICT && (ls.trailLen === ls.n || ls.probe(PROBE_CAP));
+    job.work += ls.work * DP_COST;
+    job.fixed = ls.val;
+    job.unk = ls.n - ls.trailLen;
+    if (!ok) {
       job.dead = true;
       return false;
     }
-    job.work += job.ls.work * DP_COST;
-    job.unk = job.ls.n - job.ls.trailLen;
-    if (job.ls.trailLen === job.ls.n) return true;
-    job.sats = [];
-    for (const cfg of PORTFOLIO) {
-      const sat = encode(job.p, job.ls.val, cfg.ph);
-      if (HYBRID) sat.attachLines(job.ls);
-      if (cfg.dc === 1) sat.heapVars = job.p.w * job.p.h;
-      if (cfg.dc === 2) sat.heapLo = job.p.w * job.p.h;
-      if (sat.unsat) {
-        job.dead = true;
-        return false;
-      }
-      job.sats.push(sat);
+    if (ls.trailLen === ls.n) return true;
+    const sat = encode(job.p, ls.val);
+    sat.heapLo = job.p.w * job.p.h; // decisions on the blocks' starts; the cells follow
+    if (sat.unsat) {
+      job.dead = true;
+      return false;
     }
-    job.sat = job.sats[0];
+    job.sat = sat;
     return false;
   }
-  for (const sat of job.sats) {
-    const before = sat.work;
-    const ok = sat.run(budget / job.sats.length);
-    job.work += sat.work - before;
-    if (sat.unsat) job.dead = true;
-    if (ok) {
-      job.sat = sat;
-      return true;
-    }
-  }
-  return false;
+  const sat = job.sat;
+  const before = sat.work;
+  const ok = sat.run(budget);
+  job.work += sat.work - before;
+  job.conflicts = sat.conflicts;
+  if (sat.unsat) job.dead = true;
+  return ok;
 }
 
 let spent = 0;
@@ -1557,6 +1100,8 @@ for (;;) {
       if (verify(job.p, g)) {
         job.done = true;
         write(job, g);
+        job.sat = null;
+        job.fixed = null;
       } else job.dead = true;
     } else if (!job.dead) open++;
   }
