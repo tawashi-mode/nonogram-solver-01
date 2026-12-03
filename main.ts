@@ -1019,7 +1019,7 @@ function encode(p, fixed) {
 // turn, slices doubling each round, until all are solved or the fixed total is spent. Solved puzzles are written at
 // once; the rest are written (as they stand) at the end.
 
-const TOTAL_WORK = 3.6e9;
+const TOTAL_WORK = 0.8e9;
 const FIRST_SLICE = 2.0e6;
 const PROBE_CAP = 800e6;
 const DP_COST = 0.3;
